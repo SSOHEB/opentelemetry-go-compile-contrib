@@ -115,6 +115,17 @@ func TestDBClient(t *testing.T) {
 			"the read ends when Next reports the cancel, not at the deferred Close")
 	})
 
+	t.Run("QueryCanceledWithoutFollowup", func(t *testing.T) {
+		f := testutil.NewTestFixture(t)
+		f.Run("dbclient", "-op=query-canceled-no-next")
+
+		query := testutil.RequireSpan(t, f.Traces(), testutil.IsClient)
+		rows := requireRowsSpan(t, f.Traces(), query, "rows SELECT testdb", 1)
+		require.Equal(t, ptrace.StatusCodeError, rows.Status().Code())
+		require.Less(t, rows.EndTimestamp()-rows.StartTimestamp(), pcommon.Timestamp(250*time.Millisecond),
+			"automatic cancellation closure must end the rows span without a later Next or Close")
+	})
+
 	t.Run("QueryNotRead", func(t *testing.T) {
 		// Rows closed without a call to Next get no rows span.
 		f := testutil.NewTestFixture(t)

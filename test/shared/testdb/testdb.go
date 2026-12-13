@@ -11,6 +11,8 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"io"
+	"strconv"
+	"strings"
 )
 
 // mysqlDriver is the exact instance registered under "mysql" (as opposed to a
@@ -108,6 +110,13 @@ func (c *testConn) Ping(ctx context.Context) error {
 
 // Implement driver.QueryerContext for direct query support
 func (c *testConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if strings.HasPrefix(query, "SELECT benchmark_rows=") {
+		n, err := strconv.Atoi(strings.TrimPrefix(query, "SELECT benchmark_rows="))
+		if err != nil || n < 0 {
+			return nil, fmt.Errorf("invalid benchmark row count in query %q", query)
+		}
+		return &testRows{columns: []string{"id", "name"}, benchmarkRows: n}, nil
+	}
 	return &testRows{
 		columns: []string{"id", "name"},
 		data: [][]driver.Value{
@@ -170,9 +179,10 @@ func (t *testTx) Rollback() error {
 }
 
 type testRows struct {
-	columns []string
-	data    [][]driver.Value
-	pos     int
+	columns       []string
+	data          [][]driver.Value
+	benchmarkRows int
+	pos           int
 }
 
 func (r *testRows) Columns() []string {
@@ -184,6 +194,15 @@ func (r *testRows) Close() error {
 }
 
 func (r *testRows) Next(dest []driver.Value) error {
+	if r.benchmarkRows > 0 {
+		if r.pos >= r.benchmarkRows {
+			return io.EOF
+		}
+		dest[0] = int64(r.pos + 1)
+		dest[1] = "benchmark"
+		r.pos++
+		return nil
+	}
 	if r.pos >= len(r.data) {
 		return io.EOF
 	}

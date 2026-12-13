@@ -328,3 +328,24 @@ hook_rows_close:
         before: beforeRowsCloseInstrumentation
         after: afterRowsCloseInstrumentation
         path: "go.opentelemetry.io/otelc-contrib/instrumentation/database/sql/otelcsql"
+
+hook_rows_init_context_close:
+  target: database/sql
+  where:
+    func: initContextClose
+    recv: "*Rows"
+  do:
+    - inject_hooks:
+        before: initRowsSlot
+        path: "go.opentelemetry.io/otelc-contrib/instrumentation/database/sql/otelcsql"
+
+hook_rows_await_done:
+  target: database/sql
+  where:
+    func: awaitDone
+    recv: "*Rows"
+  do:
+    - inject_hooks:
+        before: beforeRowsAwaitDone
+        after: afterRowsAwaitDone
+        path: "go.opentelemetry.io/otelc-contrib/instrumentation/database/sql/otelcsql"

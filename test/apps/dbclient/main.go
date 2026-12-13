@@ -24,7 +24,7 @@ var (
 	op         = flag.String(
 		"op",
 		"all",
-		"The operation to perform: ping, exec, query, query-row, query-canceled, commented-query, tx, tx-rollback, tx-fail, prepare, tx-stmt, conn, opendb, all",
+		"The operation to perform: ping, exec, query, query-row, query-canceled, query-canceled-no-next, commented-query, tx, tx-rollback, tx-fail, prepare, tx-stmt, conn, opendb, all",
 	)
 	exit = flag.Bool("exit", false, "End with os.Exit(0) instead of returning from main")
 )
@@ -63,6 +63,8 @@ func main() {
 		doQueryRow(ctx, db)
 	case "query-canceled":
 		doQueryCanceled(ctx, db)
+	case "query-canceled-no-next":
+		doQueryCanceledNoNext(ctx, db)
 	case "commented-query":
 		doCommentedQuery(ctx, db)
 	case "tx":
@@ -159,6 +161,35 @@ func doQueryCanceled(ctx context.Context, db *sql.DB) {
 		log.Fatal("read a row after the cancel")
 	}
 	slog.Info("query canceled", "err", rows.Err())
+	time.Sleep(canceledCloseDelay)
+}
+
+// doQueryCanceledNoNext reproduces cancellation-driven database/sql closure
+// when the caller does not invoke another public Rows.Next or Rows.Close.
+func doQueryCanceledNoNext(ctx context.Context, db *sql.DB) {
+	ctx, cancel := context.WithCancel(ctx)
+	rows, err := db.QueryContext(ctx, "SELECT id, name FROM users WHERE name = ?", "alice")
+	if err != nil {
+		log.Fatalf("failed to query: %v", err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		log.Fatalf("no row: %v", rows.Err())
+	}
+	var id int
+	var name string
+	if err := rows.Scan(&id, &name); err != nil {
+		log.Fatalf("failed to scan: %v", err)
+	}
+	cancel()
+	for i := 0; rows.Err() == nil && i < 1000; i++ {
+		time.Sleep(time.Millisecond)
+	}
+	if rows.Err() == nil {
+		log.Fatal("rows were not closed after cancellation")
+	}
+	// Let the application continue after database/sql released the rows. The
+	// deferred Close below must not determine the rows span's end timestamp.
 	time.Sleep(canceledCloseDelay)
 }
 

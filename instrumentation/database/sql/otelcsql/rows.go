@@ -4,6 +4,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 
 	"go.opentelemetry.io/otelc/pkg/hook"
@@ -12,81 +13,89 @@ import (
 	"go.opentelemetry.io/otelc-contrib/instrumentation/database/sql/otelcsql/semconv"
 )
 
-// These hooks give the rows of a traced query a rows span, see package
-// rowsspan. The read state lives in the OtelcRead field added to sql.Rows, so
-// counting a row costs a type assertion and an atomic add, and the state goes
-// away with the rows.
+// initRowsSlot publishes a slot before database/sql starts its awaitDone
+// goroutine. The after QueryContext hook fills it before rows reach callers.
+func initRowsSlot(_ hook.HookContext, rows *sql.Rows, _, _ context.Context) {
+	rows.OtelcRead = &rowsspan.Slot{}
+}
 
-// startRowsRead attaches a read to rows returned by a traced query. It runs in
-// the after hook of each QueryContext, once the query span has ended, so the
-// read starts where the query span ends.
+func rowsState(rows *sql.Rows) *rowsspan.Read {
+	if rows == nil {
+		return nil
+	}
+	slot, ok := rows.OtelcRead.(*rowsspan.Slot)
+	if !ok {
+		return nil
+	}
+	return slot.Get()
+}
+
+// startRowsRead attaches a read to rows returned by a sampled query.
 func startRowsRead(ictx hook.HookContext, rows *sql.Rows, err error) {
 	if rows == nil || err != nil {
 		return
 	}
-	st, ok := ictx.GetData().(*queryState)
-	if !ok || st.span == nil || !st.span.SpanContext().IsSampled() {
+	state, ok := ictx.GetData().(*queryState)
+	if !ok || state.span == nil || !state.span.SpanContext().IsSampled() {
 		return
 	}
-	rows.OtelcRead = rowsspan.Start(st.ctx, tracer, "rows "+semconv.SpanName(st.req))
+	slot, ok := rows.OtelcRead.(*rowsspan.Slot)
+	if !ok {
+		return
+	}
+	slot.Set(rowsspan.Start(state.ctx, tracer, "rows "+semconv.SpanName(state.req)))
 }
 
-// beforeRowsNextInstrumentation passes rows from a traced query to
-// afterRowsNextInstrumentation.
+// beforeRowsNextInstrumentation records an in-flight Next operation so a
+// concurrent automatic close waits for its row count update before finalizing.
 func beforeRowsNextInstrumentation(ictx hook.HookContext, rows *sql.Rows) {
-	if rows == nil {
-		return
-	}
-	if r, ok := rows.OtelcRead.(*rowsspan.Read); ok {
-		r.Next()
+	if state := rowsState(rows); state != nil && state.BeginNext() {
 		ictx.SetData(rows)
 	}
 }
 
-// afterRowsNextInstrumentation counts a row each time Next returns true. When
-// Next returns false with an error, it ends the read: a canceled context
-// closes the rows through the private close, so Close never runs, and a
-// deferred Close would end the span late. Without an error, false is the end
-// of a result set, and Close ends the read after the last one.
 func afterRowsNextInstrumentation(ictx hook.HookContext, ok bool) {
-	rows, traced := ictx.GetData().(*sql.Rows)
-	if !traced {
+	rows, found := ictx.GetData().(*sql.Rows)
+	if !found {
 		return
 	}
-	r := rows.OtelcRead.(*rowsspan.Read)
-	if ok {
-		r.Row()
-	} else if err := rows.Err(); err != nil {
-		r.End(err)
-	}
+	state := rowsState(rows)
+	state.FinishNext(ok)
 }
 
-// beforeRowsCloseInstrumentation passes rows from a traced query to
-// afterRowsCloseInstrumentation. Next calls Close when it reaches the end of
-// the result, so this also runs when the caller never calls Close.
 func beforeRowsCloseInstrumentation(ictx hook.HookContext, rows *sql.Rows) {
-	if rows == nil {
-		return
-	}
-	if _, ok := rows.OtelcRead.(*rowsspan.Read); ok {
+	if rowsState(rows) != nil {
 		ictx.SetData(rows)
 	}
 }
 
-// afterRowsCloseInstrumentation ends the read. Its error is the one Rows.Err
-// reports, such as a failure while fetching the result or a canceled context,
-// or else the error Close returned.
 func afterRowsCloseInstrumentation(ictx hook.HookContext, err error) {
 	rows, ok := ictx.GetData().(*sql.Rows)
-	if !ok || rows == nil {
-		return
-	}
-	r, ok := rows.OtelcRead.(*rowsspan.Read)
 	if !ok {
 		return
 	}
 	if rowsErr := rows.Err(); rowsErr != nil {
 		err = rowsErr
 	}
-	r.End(err)
+	rowsState(rows).End(err)
+}
+
+// beforeRowsAwaitDone retains Rows in hook data while database/sql waits for
+// context cancellation or completion of its internal close path.
+func beforeRowsAwaitDone(ictx hook.HookContext, rows *sql.Rows, _, _, _ context.Context) {
+	ictx.SetData(rows)
+}
+
+// afterRowsAwaitDone observes context-driven closure without requiring the
+// application to call Next or Close again.
+func afterRowsAwaitDone(ictx hook.HookContext) {
+	rows, ok := ictx.GetData().(*sql.Rows)
+	if !ok {
+		return
+	}
+	if state := rowsState(rows); state != nil {
+		if err := rows.Err(); err != nil {
+			state.End(err)
+		}
+	}
 }
